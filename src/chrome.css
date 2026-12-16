@@ -1,0 +1,18 @@
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; font: 13px system-ui, sans-serif; background: #dde1e6; user-select: none; overflow: hidden; }
+#tabs { display: flex; height: 34px; padding: 4px 6px 0; gap: 2px; align-items: flex-end; }
+.tab { display: flex; align-items: center; gap: 6px; max-width: 220px; min-width: 70px; flex: 0 1 200px; height: 30px; padding: 0 8px;
+       border-radius: 7px 7px 0 0; background: #c9ced4; color: #333; cursor: default; }
+.tab.active { background: #f6f7f8; }
+.tab .title { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tab .x { border: 0; background: none; border-radius: 3px; width: 18px; height: 18px; line-height: 16px; padding: 0; color: #555; cursor: pointer; }
+.tab .x:hover { background: #0002; }
+#newtab { border: 0; background: none; font-size: 18px; width: 28px; height: 28px; cursor: pointer; color: #333; border-radius: 5px; }
+#newtab:hover { background: #0002; }
+#toolbar { display: flex; gap: 4px; height: 40px; padding: 5px 8px; background: #f6f7f8; border-bottom: 1px solid #c2c7cd; }
+#toolbar button { width: 32px; border: 0; background: none; border-radius: 5px; font-size: 15px; cursor: pointer; color: #333; }
+#toolbar button:hover:not(:disabled) { background: #0001; }
+#toolbar button:disabled { color: #aaa; cursor: default; }
+#url { flex: 1; border: 1px solid #b5bac1; border-radius: 6px; padding: 0 10px; font: inherit; font-size: 14px; user-select: text; }
+#url:focus { outline: 2px solid #2f7fd8; border-color: transparent; }
+#status { height: 22px; padding: 3px 10px; background: #f6f7f8; color: #555; font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

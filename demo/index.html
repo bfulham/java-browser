@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Applet demo page</title></head>
+<body style="font-family: sans-serif">
+<h2>Java applet demo</h2>
+<p>The same applet written three different ways, the way sites did around 2010.</p>
+
+<h3>1. &lt;applet&gt; tag (with a jar)</h3>
+<applet code="DemoApplet.class" archive="applets/demo.jar" width="300" height="160">
+  <param name="message" value="applet tag">
+  Your browser does not support Java.
+</applet>
+
+<h3>2. &lt;object&gt; with the Sun classid, and an &lt;embed&gt; fallback</h3>
+<object classid="clsid:8AD9C840-044E-11D1-B3E9-00805F499D93" width="300" height="160"
+        codebase="http://java.sun.com/update/1.6.0/jinstall-6-windows-i586.cab">
+  <param name="code" value="DemoApplet">
+  <param name="codebase" value="applets/">
+  <param name="message" value="object tag">
+  <embed type="application/x-java-applet" code="DemoApplet" codebase="applets/" width="300" height="160" message="object tag">
+</object>
+
+<h3>3. Bare &lt;embed&gt;</h3>
+<embed type="application/x-java-applet;version=1.6" code="DemoApplet" codebase="applets/" width="300" height="160" message="embed tag">
+
+<h3>4. Sandbox probe</h3>
+<applet code="SandboxProbe" codebase="applets/" width="320" height="140"></applet>
+</body>
+</html>

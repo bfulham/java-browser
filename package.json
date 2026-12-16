@@ -1,0 +1,16 @@
+{
+  "name": "java-browser",
+  "version": "0.1.0",
+  "description": "A compatibility web browser for Linux that can run old Java applet pages",
+  "main": "src/main.js",
+  "license": "MIT",
+  "scripts": {
+    "build": "bash scripts/build.sh",
+    "start": "bash bin/java-browser",
+    "test:host": "node test/host-test.js",
+    "test:e2e": "node test/e2e.js"
+  },
+  "devDependencies": {
+    "electron": "^45.0.0"
+  }
+}

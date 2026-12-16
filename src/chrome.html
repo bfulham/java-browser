@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'">
+<link rel="stylesheet" href="chrome.css">
+</head>
+<body>
+  <div id="tabs"></div>
+  <div id="toolbar">
+    <button id="back" title="Back (Alt+Left)">&#9664;</button>
+    <button id="forward" title="Forward (Alt+Right)">&#9654;</button>
+    <button id="reload" title="Reload (Ctrl+R)">&#8635;</button>
+    <input id="url" type="text" spellcheck="false" placeholder="Enter an address or search">
+  </div>
+  <div id="status"></div>
+  <script src="chrome.js"></script>
+</body>
+</html>

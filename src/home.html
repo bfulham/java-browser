@@ -1,0 +1,19 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Java Browser</title>
+<style>
+ body { font: 16px/1.5 system-ui, sans-serif; max-width: 42em; margin: 3em auto; padding: 0 1em; color: #222; }
+ h1 { margin-bottom: 0; } .sub { color: #666; margin-top: 0; }
+ code { background: #eef; padding: 1px 5px; border-radius: 3px; }
+ a { color: #1a5fb4; }
+</style></head>
+<body>
+<h1>Java Browser</h1>
+<p class="sub">A compatibility browser for old Java applet pages.</p>
+<p>Type an address above. Pages containing <code>&lt;applet&gt;</code>, <code>&lt;object&gt;</code> or <code>&lt;embed&gt;</code>
+Java tags show a <b>Run applet</b> button. Applets run in a separate Java process with the classic applet sandbox:
+no file access, no running programs, and network access only back to the server they came from.</p>
+<ul>
+ <li><a id="demo" href="#">Open the demo page</a> (needs <code>npm run build</code> to have been run)</li>
+</ul>
+<script>document.getElementById('demo').href = new URL('../demo/index.html', location.href).href;</script>
+</body></html>

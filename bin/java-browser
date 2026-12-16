@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Launch the browser. Usage: bin/java-browser [url]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[ -d node_modules/electron ] || npm install --no-audit --no-fund
+[ -f build/host/AppletHost.class ] || bash scripts/build.sh
+# Chromium's sandbox needs a setuid helper or unprivileged user namespaces; fall back when neither is available (e.g. root).
+extra=()
+if [ "$(id -u)" = 0 ] || [ "${JAVA_BROWSER_NO_SANDBOX:-}" = 1 ]; then extra+=(--no-sandbox); fi
+exec node_modules/.bin/electron . "${extra[@]}" "$@"
