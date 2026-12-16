@@ -61,7 +61,7 @@ class AppletManager {
     const token = crypto.randomBytes(16).toString('hex');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'java-browser-'));
     const lines = [`token=${token}`];
-    for (const k of ['documentbase', 'codebase', 'code', 'archive', 'object', 'width', 'height', 'name']) {
+    for (const k of ['documentbase', 'codebase', 'code', 'archive', 'object', 'width', 'height', 'name', 'cookies']) {
       if (spec[k] !== undefined && spec[k] !== '') lines.push(`${k}=${esc(String(spec[k]), false)}`);
     }
     for (const [k, v] of Object.entries(spec.params || {})) lines.push(`param.${esc(k, true)}=${esc(String(v), false)}`);

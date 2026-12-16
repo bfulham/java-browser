@@ -72,10 +72,10 @@ const input = (host, text) => fetch(host.url('/input'), { method: 'POST', body: 
 
     console.log('Sandbox');
     const p = await startHost({
-      documentbase: base + 'index.html', codebase: 'applets/', code: 'SandboxProbe', width: 300, height: 140,
+      documentbase: base + 'index.html', codebase: 'applets/', code: 'SandboxProbe', width: 300, height: 140, cookies: 'sid=abc; theme=dark',
     }, xvfb.display);
     hosts.push(p);
-    await waitFor(() => p.out.filter((l) => l.startsWith('PROBE ')).length >= 10);
+    await waitFor(() => p.out.filter((l) => l.startsWith('PROBE ')).length >= 11);
     const probe = Object.fromEntries(p.out.filter((l) => l.startsWith('PROBE ')).map((l) => l.slice(6).split(/: (?=[^:]*$)/)));
     for (const [what, want] of Object.entries({
       'read user.home': 'blocked', 'read java.version': 'ALLOWED', 'read /etc/passwd': 'blocked', 'write /tmp/x': 'blocked',
@@ -83,6 +83,8 @@ const input = (host, text) => fetch(host.url('/input'), { method: 'POST', body: 
     })) {
       await check(`${what} -> ${want}`, async () => assert.strictEqual(probe[what], want));
     }
+    await check('browser cookies are sent on the applet\'s requests to its own server', async () => assert.deepStrictEqual(String(probe['cookie sent']).split('; ').sort(), ['sid=abc', 'theme=dark']));
+    await check('Set-Cookie from the server is reported back to the browser', async () => assert.ok(p.events.some((e) => e.type === 'setcookie' && /^fresh=1/.test(e.message))));
     await check('applet could not escape to the filesystem', async () => assert.ok(!fs.existsSync('/tmp/applet-escape')));
 
     console.log('Failure handling');

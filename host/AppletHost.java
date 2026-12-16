@@ -144,6 +144,7 @@ public final class AppletHost {
             fail("Cannot open a display for the applet: " + t, t);
         }
 
+        installCookies();
         if (!failed) {
             // Everything above this line is trusted host code. Install the sandbox before any applet byte is loaded.
             sandboxed = !"false".equals(cfg.getProperty("sandbox", "true")) && installSandbox();
@@ -275,6 +276,48 @@ public final class AppletHost {
         g.drawString(line.toString(), 8, y);
         g.dispose();
         publish(img);
+    }
+
+    // ------------------------------------------------------------------ cookies
+    private final Map<String, String> cookieJar = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * The old Java plug-in shared the browser's cookies, so applets stayed logged in. We mirror that: the browser
+     * hands us its cookies for the applet's server, we attach them to Java's requests to that host only, and
+     * anything the server sets is reported back so the browser's cookie store stays in sync.
+     */
+    private void installCookies() {
+        for (String kv : cfg.getProperty("cookies", "").split(";")) {
+            int eq = kv.indexOf('=');
+            if (eq > 0) cookieJar.put(kv.substring(0, eq).trim(), kv.substring(eq + 1).trim());
+        }
+        final String host = codeBase.getHost();
+        java.net.CookieHandler.setDefault(new java.net.CookieHandler() {
+            @Override public Map<String, List<String>> get(java.net.URI uri, Map<String, List<String>> h) {
+                if (cookieJar.isEmpty() || uri.getHost() == null || !uri.getHost().equalsIgnoreCase(host)) return Collections.emptyMap();
+                StringBuilder sb = new StringBuilder();
+                for (Map.Entry<String, String> e : cookieJar.entrySet()) {
+                    if (sb.length() > 0) sb.append("; ");
+                    sb.append(e.getKey()).append('=').append(e.getValue());
+                }
+                return Map.of("Cookie", List.of(sb.toString()));
+            }
+            @Override public void put(java.net.URI uri, Map<String, List<String>> headers) {
+                if (uri.getHost() == null || !uri.getHost().equalsIgnoreCase(host)) return;
+                for (Map.Entry<String, List<String>> e : headers.entrySet()) {
+                    if (e.getKey() == null || !e.getKey().toLowerCase(Locale.ROOT).startsWith("set-cookie")) continue;
+                    for (String raw : e.getValue()) {
+                        String nv = raw.split(";", 2)[0];
+                        int eq = nv.indexOf('=');
+                        if (eq <= 0) continue;
+                        String name = nv.substring(0, eq).trim();
+                        if (raw.toLowerCase(Locale.ROOT).matches(".*;\\s*max-age=0.*")) cookieJar.remove(name);
+                        else cookieJar.put(name, nv.substring(eq + 1).trim());
+                        event("setcookie", raw, "url", uri.toString());
+                    }
+                }
+            }
+        });
     }
 
     // ------------------------------------------------------------------ sandbox

@@ -11,6 +11,7 @@ const ROOT = path.join(__dirname, '..');
 function staticServer(dir) {
   const types = { '.html': 'text/html', '.jar': 'application/java-archive', '.class': 'application/java-vm' };
   const server = http.createServer((req, res) => {
+    if (req.url === '/whoami') { res.writeHead(200, { 'Content-Type': 'text/plain', 'Set-Cookie': 'fresh=1; Path=/' }); return res.end(req.headers.cookie || 'none'); }
     const p = path.join(dir, decodeURIComponent(req.url.split('?')[0]));
     if (!p.startsWith(dir) || !fs.existsSync(p) || fs.statSync(p).isDirectory()) { res.writeHead(404); return res.end(); }
     res.writeHead(200, { 'Content-Type': types[path.extname(p)] || 'application/octet-stream' });

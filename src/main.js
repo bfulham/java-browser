@@ -1,5 +1,5 @@
 'use strict';
-const { app, BaseWindow, WebContentsView, ipcMain, Menu } = require('electron');
+const { app, BaseWindow, WebContentsView, ipcMain, Menu, session } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const { AppletManager } = require('./applets');
@@ -26,7 +26,9 @@ let nextTabId = 1;
 const applets = new AppletManager((ownerId, appletId, evt) => {
   const tab = [...tabs.values()].find((t) => t.view.webContents.id === ownerId);
   if (!tab) return;
+  if (evt.type === 'setcookie') { storeCookie(evt); return; }
   if (evt.type === 'showDocument') {
+    console.log(`[applet ${appletId.slice(0, 4)}] asked the browser to open ${evt.url} (target ${evt.target})`);
     const url = safeUrl(evt.url);
     if (!url) return;
     if (evt.target && !['_self', '_top', '_parent'].includes(evt.target)) createTab(url);
@@ -40,6 +42,36 @@ const applets = new AppletManager((ownerId, appletId, evt) => {
     try { (rec && rec.frame ? rec.frame : tab.view.webContents.mainFrame).send('applet:event', appletId, evt); } catch { /* frame gone */ }
   }
 });
+
+// ---------------------------------------------------------------- cookies shared with applets
+const browseSession = () => session.fromPartition('persist:browse');
+
+/** Cookies the browser would send to this URL, as a "a=b; c=d" header value (includes HttpOnly ones). */
+async function cookieHeaderFor(url) {
+  try {
+    const list = await browseSession().cookies.get({ url });
+    return list.map((c) => `${c.name}=${c.value}`).join('; ');
+  } catch { return ''; }
+}
+
+/** A Set-Cookie the applet's Java process received: mirror it into the browser so both stay logged in. */
+function storeCookie(evt) {
+  try {
+    const [nv, ...attrs] = String(evt.message).split(';').map((x) => x.trim());
+    const eq = nv.indexOf('=');
+    if (eq <= 0) return;
+    const c = { url: evt.url, name: nv.slice(0, eq), value: nv.slice(eq + 1) };
+    for (const a of attrs) {
+      const [k, v = ''] = a.split('=');
+      const key = k.toLowerCase();
+      if (key === 'path' && v) c.path = v;
+      else if (key === 'secure') c.secure = true;
+      else if (key === 'httponly') c.httpOnly = true;
+      else if (key === 'max-age' && !Number.isNaN(+v)) c.expirationDate = Date.now() / 1000 + +v;
+    }
+    browseSession().cookies.set(c).catch(() => {});
+  } catch { /* ignore malformed cookie */ }
+}
 
 // ---------------------------------------------------------------- URL handling
 function safeUrl(u) {
@@ -219,6 +251,7 @@ ipcMain.on('applet:setAutorun', (e, on) => {
 ipcMain.handle('applet:start', async (e, spec) => {
   const clean = sanitizeSpec(spec, e.senderFrame.url, e.senderFrame);
   if (clean.error) return clean;
+  clean.cookies = await cookieHeaderFor(clean.codebase);
   return applets.start(e.sender.id, clean);
 });
 ipcMain.handle('applet:frame', (e, id, seq) => applets.frame(String(id), e.sender.id, seq));

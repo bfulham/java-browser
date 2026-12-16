@@ -16,11 +16,23 @@ public class SandboxProbe extends Applet {
         probe("connect elsewhere", () -> { new java.net.Socket("example.com", 80); });
         probe("getImage from codebase", () -> { Toolkit.getDefaultToolkit().getImage(new java.net.URL(getCodeBase(), "demo.jar")); });
         probe("getImage elsewhere", () -> { Toolkit.getDefaultToolkit().getImage(new java.net.URL("http://example.com/a.gif")); });
+        cookieProbe();
         probe("connect codebase", () -> {
             try (java.net.Socket s = new java.net.Socket(getCodeBase().getHost(), getCodeBase().getPort() > 0 ? getCodeBase().getPort() : 80)) {
                 s.isConnected();
             }
         });
+    }
+
+    private void cookieProbe() {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(
+                new java.net.URL(getCodeBase(), "/whoami").openStream()))) {
+            String body = r.readLine();
+            lines.add("cookie sent: " + body);
+            System.out.println("PROBE cookie sent: " + body);
+        } catch (Throwable t) {
+            System.out.println("PROBE cookie sent: error " + t);
+        }
     }
 
     interface Check { void run() throws Exception; }
