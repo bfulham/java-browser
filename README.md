@@ -27,7 +27,7 @@ This project brings applets back without any plug-in:
 
 ## Install & run
 
-You need Node 18+, a JDK (17 or 21 recommended) and Xvfb:
+You need Node 18+ (Electron is pinned to 33.x so it installs on Node 18), a JDK (17 or 21 recommended) and Xvfb:
 
 ```bash
 sudo apt install openjdk-21-jdk xvfb      # Debian/Ubuntu; use your distro's equivalents
