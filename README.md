@@ -8,7 +8,7 @@ Modern browsers dropped the NPAPI plug-in interface Java used, and JDK 11+ remov
 This project brings applets back without any plug-in:
 
 ```
- Electron browser (tabs, URL bar)             one per applet
+ Electron browser (tabs, URL bar)             one per server (shared by its applets)
 ┌──────────────────────────────────┐        ┌───────────────────────────────────┐
 │ page  ──►  <canvas> placeholder  │ frames │ Xvfb (private virtual display)    │
 │  preload.js finds applet tags,   │◄───────│  └─ JVM running AppletHost:       │
@@ -49,8 +49,11 @@ Applets are untrusted code from the 2000s. Several things limit the damage:
 * **Applet sandbox.** The host installs a Java `Policy` + `SecurityManager` that reproduces the classic
   unsigned-applet rules: no file access, no process execution, no `System.exit`, almost no system
   properties, and sockets only back to the host the applet was loaded from. The tests verify each of these.
-* **Process isolation.** Each applet runs in its own JVM on its own virtual display; the control port is
-  bound to loopback and needs a per-applet random token. Pages cannot talk to it directly.
+* **Process isolation.** Applets run in a separate JVM on a private virtual display, never in the browser. Like the
+  old plug-in, all applets from one server share a JVM and class loader, because real applets keep state (a
+  login, a session) in static fields and expect the next page's applets to see it. Different servers never
+  share a JVM. The JVM is stopped 30 minutes after its last applet goes away, or when you quit. The control port
+  is bound to loopback and needs a random token; pages cannot talk to it directly.
 * A web page cannot make the browser load applet code from `file://`.
 
 Caveats:

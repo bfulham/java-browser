@@ -24,9 +24,9 @@ let activeId = null;
 let nextTabId = 1;
 
 const applets = new AppletManager((ownerId, appletId, evt) => {
+  if (evt.type === 'setcookie') { storeCookie(evt); return; }
   const tab = [...tabs.values()].find((t) => t.view.webContents.id === ownerId);
   if (!tab) return;
-  if (evt.type === 'setcookie') { storeCookie(evt); return; }
   if (evt.type === 'showDocument') {
     console.log(`[applet ${appletId.slice(0, 4)}] asked the browser to open ${evt.url} (target ${evt.target})`);
     const url = safeUrl(evt.url);

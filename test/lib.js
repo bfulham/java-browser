@@ -30,12 +30,15 @@ function startXvfb(w = 800, h = 600) {
   });
 }
 
+/**
+ * Starts one AppletHost JVM (for the codebase in props) and launches the applet described by props into it.
+ * Returns a handle; h.launch(more) starts further applets in the same JVM, like a second page would.
+ */
 function startHost(props, display) {
   const token = crypto.randomBytes(8).toString('hex');
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'jb-test-')), 'a.properties');
-  const lines = [`token=${token}`];
-  for (const [k, v] of Object.entries(props)) lines.push(`${k}=${String(v).replace(/\\/g, '\\\\').replace(/\n/g, ' ')}`);
-  fs.writeFileSync(file, lines.join('\n'));
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'jb-test-')), 'host.properties');
+  const codebase = new URL(props.codebase, props.documentbase).href;
+  fs.writeFileSync(file, [`token=${token}`, `codebase=${codebase}`, `cookies=${props.cookies || ''}`, 'screenw=2048', 'screenh=1536'].join('\n'));
   const proc = spawn('java', ['-Djava.security.manager=allow', '-cp', path.join(ROOT, 'build/host'), 'AppletHost', file],
     { env: { ...process.env, DISPLAY: display }, stdio: ['ignore', 'pipe', 'pipe'] });
   const out = [];
@@ -54,10 +57,21 @@ function startHost(props, display) {
     }
   });
   proc.stderr.on('data', (d) => out.push('[stderr] ' + d.toString().trim()));
-  return readyP.then((info) => ({
-    proc, out, events, token, port: info.port, info,
-    url: (p) => `http://127.0.0.1:${info.port}${p}${p.includes('?') ? '&' : '?'}token=${token}`,
-  }));
+  return readyP.then(async (info) => {
+    const h = {
+      proc, out, events, token, port: info.port, info, id: null,
+      // url(path, id): id defaults to the first applet launched
+      url: (p, id) => `http://127.0.0.1:${info.port}${p}${p.includes('?') ? '&' : '?'}id=${id ?? h.id}&token=${token}`,
+      async launch(more) {
+        const lines = [];
+        for (const [k, v] of Object.entries({ ...props, ...more })) lines.push(`${k}=${String(v).replace(/\\/g, '\\\\').replace(/\n/g, ' ')}`);
+        const r = await fetch(`http://127.0.0.1:${info.port}/start?token=${token}`, { method: 'POST', body: lines.join('\n') });
+        return Number((await r.text()).replace('id=', ''));
+      },
+    };
+    h.id = await h.launch({});
+    return h;
+  });
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

@@ -10,9 +10,8 @@ import java.awt.FontMetrics;
 import java.awt.Frame;
 import java.awt.Graphics2D;
 import java.awt.Image;
-import java.awt.Point;
-import java.awt.RenderingHints;
 import java.awt.Rectangle;
+import java.awt.RenderingHints;
 import java.awt.Robot;
 import java.awt.Toolkit;
 import java.awt.event.InputEvent;
@@ -25,6 +24,7 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.StringReader;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URL;
@@ -46,55 +46,57 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.imageio.ImageIO;
 
 /**
  * AppletHost: a stand-in for the long gone "appletviewer" / NPAPI Java plug-in.
  *
- * It loads one applet (given by a .properties file), runs it inside a sandbox that
- * mimics the classic applet security model, and exposes the rendered output and
- * input over a tiny loopback-only HTTP API so that the browser can embed it in a page:
+ * One AppletHost JVM serves every applet that comes from the same server, exactly like the old browser plug-in did.
+ * That matters: real applets keep state (a login, a session id) in static fields and expect the next applet on the
+ * next page to see it, so applets from one server share one JVM and one class loader per (codebase, archive) pair.
+ * The JVM outlives individual pages; the browser destroys applets as the user navigates away.
  *
- *   GET  /frame?seq=N&token=T   long-poll for a PNG newer than N (204 if none)
- *   POST /input?token=T         newline separated input commands (see handleInput)
- *   POST /stop?token=T          shut down
+ * Each applet's real AWT window is shown on the X display named by $DISPLAY (a private Xvfb the browser starts for
+ * this JVM), screenshotted with java.awt.Robot, and driven with Robot input. Heavyweight AWT widgets therefore work
+ * exactly as they did in 2010. Windows are laid out so that they never overlap.
+ *
+ * Loopback-only HTTP API (every call needs ?token=T):
+ *   POST /start            body: applet properties          -> "id=N"
+ *   GET  /frame?id=N&seq=S long-poll for a PNG newer than S (204 if none, 410 if the applet is gone)
+ *   POST /input?id=N       newline separated input commands (see handleInput)
+ *   POST /stop?id=N        stop + destroy one applet
+ *   POST /quit             exit the JVM
  *
  * Lines on stdout starting with "READY " or "EVT " are consumed by the browser.
- *
- * Rendering: the applet's real AWT window is shown on the X display named by $DISPLAY (the browser gives
- * every applet its own private Xvfb) and captured with java.awt.Robot; input is injected with Robot.
- * Heavyweight AWT widgets (Button, TextField, Choice ...) therefore work exactly as they did in 2010.
  */
 public final class AppletHost {
 
-    // ------------------------------------------------------------------ state
+    // ------------------------------------------------------------------ JVM-wide state
     private final Properties cfg;
     private final String token;
-    private int width;
-    private int height;
-
-    private final Object frameLock = new Object();
-    private byte[] latestPng = new byte[0];
-    private int seq = 0;
-    private volatile boolean stopping = false;
-    private volatile boolean failed = false;
-
-    private Frame frame;
-    private Applet applet;
-    private Robot robot;
-    private Properties params = new Properties();
-    private URL documentBase;
-    private URL codeBase;
-    private boolean sandboxed = false;
     private final boolean debug;
+    private final int screenW;
+    private final int screenH;
+    private URL groupCodeBase;
+    private Robot robot;
+    private String fatal;
+    private volatile boolean stopping = false;
+    private boolean sandboxed = false;
+
+    private final Map<Integer, Instance> instances = new ConcurrentHashMap<>();
+    private final AtomicInteger nextId = new AtomicInteger(1);
+    private final Map<String, URLClassLoader> loaders = new HashMap<>();
+    private final Map<String, String> cookieJar = new ConcurrentHashMap<>();
 
     private AppletHost(Properties cfg) {
         this.cfg = cfg;
         this.token = cfg.getProperty("token", "");
         this.debug = "true".equals(cfg.getProperty("debug"));
-        this.width = clamp(parseInt(cfg.getProperty("width"), 300), 1, 4096);
-        this.height = clamp(parseInt(cfg.getProperty("height"), 150), 1, 4096);
+        this.screenW = parseInt(cfg.getProperty("screenw"), 4096);
+        this.screenH = parseInt(cfg.getProperty("screenh"), 3072);
     }
 
     public static void main(String[] args) throws Exception {
@@ -110,24 +112,23 @@ public final class AppletHost {
         new AppletHost(cfg).run();
     }
 
-    // ------------------------------------------------------------------ lifecycle
     private void run() throws Exception {
-        for (String k : cfg.stringPropertyNames()) {
-            if (k.startsWith("param.")) params.setProperty(k.substring(6).toLowerCase(Locale.ROOT), cfg.getProperty(k));
-        }
-        documentBase = new URL(cfg.getProperty("documentbase"));
-        String cb = cfg.getProperty("codebase", "");
-        codeBase = cb.isEmpty() ? new URL(documentBase, ".") : new URL(documentBase, cb);
-        String cbs = codeBase.toExternalForm();
-        if (!cbs.endsWith("/")) codeBase = new URL(cbs + "/");
+        groupCodeBase = new URL(cfg.getProperty("codebase"));
 
-        // Start the HTTP endpoint first so the browser can connect as soon as READY is printed.
         HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/start", this::handleStart);
         server.createContext("/frame", this::handleFrame);
         server.createContext("/input", this::handleInput);
         server.createContext("/stop", ex -> {
+            if (!authorized(ex)) return;
+            Instance i = instance(ex);
+            if (i != null) destroy(i);
+            reply(ex, 200, "text/plain", "ok".getBytes(StandardCharsets.UTF_8));
+        });
+        server.createContext("/quit", ex -> {
+            if (!authorized(ex)) return;
             reply(ex, 200, "text/plain", "bye".getBytes(StandardCharsets.UTF_8));
-            shutdown();
+            Runtime.getRuntime().halt(0);
         });
         server.setExecutor(Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "host-http");
@@ -137,77 +138,112 @@ public final class AppletHost {
         server.start();
 
         try {
-            frame = new Frame("applet");
-            frame.setUndecorated(true);
-            frame.setBackground(Color.WHITE);
-            frame.setLayout(new java.awt.BorderLayout());
             robot = new Robot();
+            // Make AWT initialise its toolkit now, while we are still fully trusted.
+            Toolkit.getDefaultToolkit();
         } catch (Throwable t) {
-            fail("Cannot open a display for the applet: " + t, t);
+            fatal = "Cannot open a display for applets: " + t;
         }
 
-        dbg("documentbase=" + documentBase + " codebase=" + codeBase + " code=" + cfg.getProperty("code")
-                + " archive=" + cfg.getProperty("archive") + " size=" + width + "x" + height);
-        dbg("params=" + params);
-        dbg("cookie names sent to applet requests=" + cfg.getProperty("cookies", "").replaceAll("=[^;]*", ""));
         installCookies();
-        if (!failed) {
+        if (fatal == null) {
             // Everything above this line is trusted host code. Install the sandbox before any applet byte is loaded.
             sandboxed = !"false".equals(cfg.getProperty("sandbox", "true")) && installSandbox();
         }
 
-        System.out.println("READY port=" + server.getAddress().getPort() + " sandbox=" + sandboxed
-                + " render=robot");
+        System.out.println("READY port=" + server.getAddress().getPort() + " sandbox=" + sandboxed + " render=robot");
         System.out.flush();
 
-        if (!failed) loadAndStartApplet();
-
-        // Capture loop
-        int lastHash = 0;
-        boolean first = true;
+        // Capture loop for every live applet
         while (!stopping) {
-            try {
-                if (!failed) {
-                    BufferedImage img = capture();
-                    if (img != null) {
-                        int h = Arrays.hashCode(((DataBufferInt) img.getRaster().getDataBuffer()).getData());
-                        if (first || h != lastHash) {
-                            first = false;
-                            lastHash = h;
-                            publish(img);
-                        }
+            boolean any = false;
+            for (Instance i : instances.values()) {
+                if (i.failed || i.stopped || i.frame == null || !i.frame.isShowing()) continue;
+                any = true;
+                try {
+                    BufferedImage img = toIntRgb(robot.createScreenCapture(new Rectangle(i.slot.x, i.slot.y, i.width, i.height)));
+                    int h = Arrays.hashCode(((DataBufferInt) img.getRaster().getDataBuffer()).getData());
+                    if (i.firstFrame || h != i.lastHash) {
+                        i.firstFrame = false;
+                        i.lastHash = h;
+                        publish(i, img);
                     }
+                } catch (Throwable t) {
+                    // a failed capture must not take the other applets down
                 }
-                Thread.sleep(failed ? 250 : 45);
-            } catch (InterruptedException e) {
-                break;
-            } catch (Throwable t) {
-                // keep going; a failed capture should not kill the applet
-                Thread.sleep(250);
             }
+            Thread.sleep(any ? 45 : 150);
         }
     }
 
-    private void shutdown() {
-        stopping = true;
-        synchronized (frameLock) { frameLock.notifyAll(); }
-        new Thread(() -> {
-            try {
-                if (applet != null) {
-                    applet.stop();
-                    applet.destroy();
-                }
-            } catch (Throwable ignored) { }
-            Runtime.getRuntime().halt(0);
-        }, "shutdown").start();
+    // ------------------------------------------------------------------ one running applet
+    private final class Instance {
+        final int id;
+        final Properties acfg;
+        final Properties params = new Properties();
+        URL documentBase;
+        URL codeBase;
+        final String name;
+        volatile int width;
+        volatile int height;
+        Frame frame;
+        Applet applet;
+        Rectangle slot;
+        volatile boolean failed;
+        volatile boolean stopped;
+        byte[] png = new byte[0];
+        int seq = 0;
+        int lastHash;
+        boolean firstFrame = true;
+        final Map<String, InputStream> streams = new HashMap<>();
+
+        Instance(int id, Properties acfg) throws IOException {
+            this.id = id;
+            this.acfg = acfg;
+            this.name = acfg.getProperty("name", "");
+            this.width = clamp(parseInt(acfg.getProperty("width"), 300), 1, 4096);
+            this.height = clamp(parseInt(acfg.getProperty("height"), 150), 1, 4096);
+            for (String k : acfg.stringPropertyNames()) {
+                if (k.startsWith("param.")) params.setProperty(k.substring(6).toLowerCase(Locale.ROOT), acfg.getProperty(k));
+            }
+            documentBase = new URL(acfg.getProperty("documentbase"));
+            String cb = acfg.getProperty("codebase", "");
+            String cbs = (cb.isEmpty() ? new URL(documentBase, ".") : new URL(documentBase, cb)).toExternalForm();
+            codeBase = new URL(cbs.endsWith("/") ? cbs : cbs + "/");
+        }
+
+        void event(String type, String message, String... extra) { emit(id, type, message, extra); }
     }
 
-    // ------------------------------------------------------------------ loading
-    private void loadAndStartApplet() {
+    private void handleStart(HttpExchange ex) throws IOException {
+        if (!authorized(ex)) return;
+        String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        Properties p = new Properties();
+        p.load(new StringReader(body));
+        Instance inst;
         try {
-            String code = cfg.getProperty("code", "").trim();
+            inst = new Instance(nextId.getAndIncrement(), p);
+        } catch (Exception e) {
+            reply(ex, 400, "text/plain", String.valueOf(e).getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        mergeCookies(p.getProperty("cookies", ""));
+        instances.put(inst.id, inst);
+        dbg(inst.id, "documentbase=" + inst.documentBase + " codebase=" + inst.codeBase + " code=" + p.getProperty("code")
+                + " archive=" + p.getProperty("archive") + " size=" + inst.width + "x" + inst.height);
+        dbg(inst.id, "params=" + inst.params);
+        dbg(inst.id, "cookie names the browser had=" + p.getProperty("cookies", "").replaceAll("=[^;]*", ""));
+        Thread t = new Thread(() -> startInstance(inst), "applet-start-" + inst.id);
+        t.start();
+        reply(ex, 200, "text/plain", ("id=" + inst.id).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void startInstance(Instance inst) {
+        try {
+            if (fatal != null) throw new IllegalStateException(fatal);
+            String code = inst.acfg.getProperty("code", "").trim();
             if (code.isEmpty()) {
-                if (!cfg.getProperty("object", "").isEmpty()) {
+                if (!inst.acfg.getProperty("object", "").isEmpty()) {
                     throw new IllegalArgumentException("Serialized applets (the 'object' attribute) are not supported");
                 }
                 throw new IllegalArgumentException("The applet tag has no 'code' attribute");
@@ -215,58 +251,89 @@ public final class AppletHost {
             if (code.endsWith(".class")) code = code.substring(0, code.length() - 6);
             code = code.replace('/', '.');
 
+            ClassLoader loader = loaderFor(inst);
+            Class<?> cls = loader.loadClass(code);
+            Object o = cls.getDeclaredConstructor().newInstance();
+            if (!(o instanceof Applet)) throw new ClassCastException(code + " is not a java.applet.Applet");
+            inst.applet = (Applet) o;
+            inst.applet.setStub(new Stub(inst));
+
+            inst.frame = new Frame("applet");
+            inst.frame.setUndecorated(true);
+            inst.frame.setBackground(Color.WHITE);
+            inst.frame.setLayout(new java.awt.BorderLayout());
+            inst.frame.add(inst.applet, java.awt.BorderLayout.CENTER);
+            inst.slot = allocate(inst, inst.width, inst.height);
+            inst.frame.setBounds(inst.slot);
+            inst.frame.setVisible(true);
+
+            inst.applet.setSize(inst.width, inst.height);
+            inst.applet.init();
+            inst.frame.validate();
+            inst.applet.start();
+        } catch (Throwable e) {
+            Throwable root = e;
+            while (root.getCause() != null && root.getCause() != root) root = root.getCause();
+            if (inst.frame == null || inst.applet == null) {
+                fail(inst, "Could not start applet: " + root, e);
+            } else {
+                e.printStackTrace();
+                inst.event("error", "Applet threw " + e);
+            }
+        }
+    }
+
+    /** One class loader per (codebase, archive) pair, shared by all applets that ask for it, like the old plug-in. */
+    private ClassLoader loaderFor(Instance inst) throws IOException {
+        String archive = inst.acfg.getProperty("archive", "").trim();
+        String key = inst.codeBase + "|" + archive;
+        synchronized (loaders) {
+            URLClassLoader l = loaders.get(key);
+            if (l != null) return l;
             List<URL> urls = new ArrayList<>();
-            String archive = cfg.getProperty("archive", "").trim();
             if (!archive.isEmpty()) {
                 for (String a : archive.split("[,;\\s]+")) {
-                    if (!a.isEmpty()) urls.add(new URL(codeBase, a));
+                    if (!a.isEmpty()) urls.add(new URL(inst.codeBase, a));
                 }
             }
-            urls.add(codeBase);
-
+            urls.add(inst.codeBase);
             // Parent is the platform loader so applets can see the JDK but not this host's classes.
-            URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), ClassLoader.getPlatformClassLoader()) {
+            l = new URLClassLoader(urls.toArray(new URL[0]), ClassLoader.getPlatformClassLoader()) {
                 @Override public Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
                     try {
                         return super.loadClass(name, resolve);
                     } catch (ClassNotFoundException e) {
-                        dbg("class not found: " + name);
+                        dbg(inst.id, "class not found: " + name);
                         throw e;
                     }
                 }
             };
-            Class<?> cls = loader.loadClass(code);
-            Object o = cls.getDeclaredConstructor().newInstance();
-            if (!(o instanceof Applet)) throw new ClassCastException(code + " is not a java.applet.Applet");
-            applet = (Applet) o;
-            applet.setStub(new Stub());
-            frame.add(applet, java.awt.BorderLayout.CENTER);
-            frame.setSize(width, height);
-            frame.setLocation(0, 0);
-            frame.setVisible(true);
-            Thread t = new Thread(() -> {
-                try {
-                    applet.setSize(width, height);
-                    applet.init();
-                    frame.validate();
-                    applet.start();
-                } catch (Throwable e) {
-                    e.printStackTrace();
-                    event("error", "Applet threw " + e);
-                }
-            }, "applet-init");
-            t.start();
-        } catch (Throwable e) {
-            Throwable root = e;
-            while (root.getCause() != null && root.getCause() != root) root = root.getCause();
-            fail("Could not start applet: " + root, e);
+            loaders.put(key, l);
+            return l;
         }
     }
 
-    private void fail(String message, Throwable t) {
-        failed = true;
+    private void destroy(Instance inst) {
+        if (inst.stopped) return;
+        inst.stopped = true;
+        instances.remove(inst.id);
+        synchronized (inst) { inst.notifyAll(); }
+        new Thread(() -> {
+            try {
+                if (inst.applet != null) {
+                    inst.applet.stop();
+                    inst.applet.destroy();
+                }
+            } catch (Throwable ignored) { }
+            if (inst.frame != null) EventQueue.invokeLater(inst.frame::dispose);
+        }, "applet-destroy-" + inst.id).start();
+    }
+
+    private void fail(Instance inst, String message, Throwable t) {
+        inst.failed = true;
         if (t != null) t.printStackTrace();
-        event("error", message);
+        inst.event("error", message);
+        int width = inst.width, height = inst.height;
         BufferedImage img = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
         Graphics2D g = img.createGraphics();
         g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
@@ -290,26 +357,55 @@ public final class AppletHost {
         }
         g.drawString(line.toString(), 8, y);
         g.dispose();
-        publish(img);
+        publish(inst, img);
+        if (inst.frame != null) EventQueue.invokeLater(inst.frame::dispose);
+    }
+
+    /** First-fit placement so applet windows never overlap on the shared virtual screen. */
+    private synchronized Rectangle allocate(Instance self, int w, int h) {
+        List<Integer> xs = new ArrayList<>(List.of(0));
+        List<Integer> ys = new ArrayList<>(List.of(0));
+        List<Rectangle> used = new ArrayList<>();
+        for (Instance o : instances.values()) {
+            if (o != self && o.slot != null && !o.stopped && !o.failed) {
+                used.add(o.slot);
+                xs.add(o.slot.x + o.slot.width);
+                ys.add(o.slot.y + o.slot.height);
+            }
+        }
+        Collections.sort(xs);
+        Collections.sort(ys);
+        for (int y : ys) {
+            for (int x : xs) {
+                Rectangle c = new Rectangle(x, y, w, h);
+                if (c.x + w > screenW || c.y + h > screenH) continue;
+                boolean clash = false;
+                for (Rectangle r : used) if (r.intersects(c)) { clash = true; break; }
+                if (!clash) return c;
+            }
+        }
+        return new Rectangle(0, 0, w, h); // screen full: overlap rather than fail
     }
 
     // ------------------------------------------------------------------ cookies
-    private final Map<String, String> cookieJar = new java.util.concurrent.ConcurrentHashMap<>();
-
-    /**
-     * The old Java plug-in shared the browser's cookies, so applets stayed logged in. We mirror that: the browser
-     * hands us its cookies for the applet's server, we attach them to Java's requests to that host only, and
-     * anything the server sets is reported back so the browser's cookie store stays in sync.
-     */
-    private void installCookies() {
-        for (String kv : cfg.getProperty("cookies", "").split(";")) {
+    private void mergeCookies(String header) {
+        for (String kv : header.split(";")) {
             int eq = kv.indexOf('=');
             if (eq > 0) cookieJar.put(kv.substring(0, eq).trim(), kv.substring(eq + 1).trim());
         }
-        final String host = codeBase.getHost();
+    }
+
+    /**
+     * The old Java plug-in shared the browser's cookies. We mirror that: the browser hands us its cookies for the
+     * applets' server, we attach them to Java's requests to that host only, and anything the server sets is
+     * reported back so the browser's cookie store stays in sync.
+     */
+    private void installCookies() {
+        mergeCookies(cfg.getProperty("cookies", ""));
+        final String host = groupCodeBase.getHost();
         java.net.CookieHandler.setDefault(new java.net.CookieHandler() {
             @Override public Map<String, List<String>> get(java.net.URI uri, Map<String, List<String>> h) {
-                dbg("http request " + uri + (cookieJar.isEmpty() ? " (no cookies)" : " (+" + cookieJar.size() + " cookies)"));
+                dbg(0, "http request " + uri + (cookieJar.isEmpty() ? " (no cookies)" : " (+" + cookieJar.size() + " cookies)"));
                 if (cookieJar.isEmpty() || uri.getHost() == null || !uri.getHost().equalsIgnoreCase(host)) return Collections.emptyMap();
                 StringBuilder sb = new StringBuilder();
                 for (Map.Entry<String, String> e : cookieJar.entrySet()) {
@@ -329,7 +425,7 @@ public final class AppletHost {
                         String name = nv.substring(0, eq).trim();
                         if (raw.toLowerCase(Locale.ROOT).matches(".*;\\s*max-age=0.*")) cookieJar.remove(name);
                         else cookieJar.put(name, nv.substring(eq + 1).trim());
-                        event("setcookie", raw, "url", uri.toString());
+                        emit(0, "setcookie", raw, "url", uri.toString());
                     }
                 }
             }
@@ -342,7 +438,7 @@ public final class AppletHost {
         try {
             CodeSource self = AppletHost.class.getProtectionDomain().getCodeSource();
             String hostPath = self != null && self.getLocation() != null ? self.getLocation().getPath() : null;
-            Policy.setPolicy(new AppletPolicy(hostPath, codeBase));
+            Policy.setPolicy(new AppletPolicy(hostPath, groupCodeBase));
             System.setSecurityManager(new SecurityManager());
             return true;
         } catch (Throwable t) {
@@ -423,50 +519,57 @@ public final class AppletHost {
 
     // ------------------------------------------------------------------ applet stub / context
     private final class Stub implements AppletStub {
-        @Override public boolean isActive() { return true; }
-        @Override public URL getDocumentBase() { return documentBase; }
-        @Override public URL getCodeBase() { return codeBase; }
+        private final Instance inst;
+        Stub(Instance inst) { this.inst = inst; }
+        @Override public boolean isActive() { return !inst.stopped; }
+        @Override public URL getDocumentBase() { return inst.documentBase; }
+        @Override public URL getCodeBase() { return inst.codeBase; }
         @Override public String getParameter(String name) {
-            return name == null ? null : params.getProperty(name.toLowerCase(Locale.ROOT));
+            return name == null ? null : inst.params.getProperty(name.toLowerCase(Locale.ROOT));
         }
-        @Override public AppletContext getAppletContext() { return context; }
+        @Override public AppletContext getAppletContext() { return new Context(inst); }
         @Override public void appletResize(int w, int h) {
-            width = clamp(w, 1, 4096);
-            height = clamp(h, 1, 4096);
+            inst.width = clamp(w, 1, 4096);
+            inst.height = clamp(h, 1, 4096);
+            inst.slot = allocate(inst, inst.width, inst.height);
             EventQueue.invokeLater(() -> {
-                frame.setSize(width, height);
-                frame.validate();
+                inst.frame.setBounds(inst.slot);
+                inst.frame.validate();
             });
         }
     }
 
-    private final Map<String, InputStream> streams = new HashMap<>();
+    private final class Context implements AppletContext {
+        private final Instance inst;
+        Context(Instance inst) { this.inst = inst; }
 
-    private final AppletContext context = new AppletContext() {
+        private List<Applet> samePage() {
+            List<Applet> out = new ArrayList<>();
+            for (Instance o : instances.values()) {
+                if (o.applet != null && o.documentBase.equals(inst.documentBase)) out.add(o.applet);
+            }
+            return out;
+        }
         @Override public AudioClip getAudioClip(URL url) { return Applet.newAudioClip(url); }
         @Override public Image getImage(URL url) { return Toolkit.getDefaultToolkit().getImage(url); }
-        @Override public Applet getApplet(String name) { return applet; }
-        @Override public Enumeration<Applet> getApplets() {
-            return applet == null ? Collections.emptyEnumeration() : Collections.enumeration(List.of(applet));
+        @Override public Applet getApplet(String name) {
+            for (Instance o : instances.values()) {
+                if (o.applet != null && o.documentBase.equals(inst.documentBase) && name != null && name.equals(o.name)) return o.applet;
+            }
+            return null;
         }
+        @Override public Enumeration<Applet> getApplets() { return Collections.enumeration(samePage()); }
         @Override public void showDocument(URL url) { showDocument(url, "_self"); }
         @Override public void showDocument(URL url, String target) {
-            event("showDocument", url.toExternalForm(), "target", target == null ? "_self" : target);
+            inst.event("showDocument", url.toExternalForm(), "target", target == null ? "_self" : target);
         }
-        @Override public void showStatus(String status) { event("status", status == null ? "" : status); }
-        @Override public void setStream(String key, InputStream stream) { synchronized (streams) { streams.put(key, stream); } }
-        @Override public InputStream getStream(String key) { synchronized (streams) { return streams.get(key); } }
-        @Override public Iterator<String> getStreamKeys() { synchronized (streams) { return new ArrayList<>(streams.keySet()).iterator(); } }
-    };
-
-    // ------------------------------------------------------------------ frames
-    private BufferedImage capture() throws Exception {
-        if (frame == null || !frame.isDisplayable()) return null;
-        if (!frame.isShowing()) return null;
-        Point p = frame.getLocationOnScreen();
-        return toIntRgb(robot.createScreenCapture(new Rectangle(p.x, p.y, width, height)));
+        @Override public void showStatus(String status) { inst.event("status", status == null ? "" : status); }
+        @Override public void setStream(String key, InputStream stream) { synchronized (inst.streams) { inst.streams.put(key, stream); } }
+        @Override public InputStream getStream(String key) { synchronized (inst.streams) { return inst.streams.get(key); } }
+        @Override public Iterator<String> getStreamKeys() { synchronized (inst.streams) { return new ArrayList<>(inst.streams.keySet()).iterator(); } }
     }
 
+    // ------------------------------------------------------------------ frames
     private static BufferedImage toIntRgb(BufferedImage src) {
         if (src.getType() == BufferedImage.TYPE_INT_RGB) return src;
         BufferedImage out = new BufferedImage(src.getWidth(), src.getHeight(), BufferedImage.TYPE_INT_RGB);
@@ -476,14 +579,14 @@ public final class AppletHost {
         return out;
     }
 
-    private void publish(BufferedImage img) {
+    private void publish(Instance inst, BufferedImage img) {
         try {
             ByteArrayOutputStream bos = new ByteArrayOutputStream(16 * 1024);
             ImageIO.write(img, "png", bos);
-            synchronized (frameLock) {
-                latestPng = bos.toByteArray();
-                seq++;
-                frameLock.notifyAll();
+            synchronized (inst) {
+                inst.png = bos.toByteArray();
+                inst.seq++;
+                inst.notifyAll();
             }
         } catch (IOException e) {
             // ignore
@@ -493,9 +596,9 @@ public final class AppletHost {
     // ------------------------------------------------------------------ http
     private boolean authorized(HttpExchange ex) throws IOException {
         String q = ex.getRequestURI().getRawQuery();
-        if (q != null) {
+        if (q != null && !token.isEmpty()) {
             for (String kv : q.split("&")) {
-                if (kv.equals("token=" + token) && !token.isEmpty()) return true;
+                if (kv.equals("token=" + token)) return true;
             }
         }
         reply(ex, 403, "text/plain", "forbidden".getBytes(StandardCharsets.UTF_8));
@@ -511,31 +614,35 @@ public final class AppletHost {
         return dflt;
     }
 
+    private Instance instance(HttpExchange ex) {
+        return instances.get(queryInt(ex, "id", -1));
+    }
+
     private void handleFrame(HttpExchange ex) throws IOException {
         if (!authorized(ex)) return;
+        Instance inst = instance(ex);
+        if (inst == null) { reply(ex, 410, "text/plain", "gone".getBytes(StandardCharsets.UTF_8)); return; }
         int since = queryInt(ex, "seq", 0);
         byte[] data;
         int cur;
-        synchronized (frameLock) {
+        synchronized (inst) {
             long deadline = System.currentTimeMillis() + 1500;
             try {
-                while (seq <= since && !stopping) {
+                while (inst.seq <= since && !stopping && !inst.stopped) {
                     long left = deadline - System.currentTimeMillis();
                     if (left <= 0) break;
-                    frameLock.wait(left);
+                    inst.wait(left);
                 }
             } catch (InterruptedException ignored) { }
-            data = latestPng;
-            cur = seq;
+            data = inst.png;
+            cur = inst.seq;
         }
+        if (inst.stopped) { reply(ex, 410, "text/plain", "gone".getBytes(StandardCharsets.UTF_8)); return; }
         ex.getResponseHeaders().add("X-Seq", Integer.toString(cur));
-        ex.getResponseHeaders().add("X-Width", Integer.toString(width));
-        ex.getResponseHeaders().add("X-Height", Integer.toString(height));
-        if (cur <= since) {
-            reply(ex, 204, "text/plain", new byte[0]);
-        } else {
-            reply(ex, 200, "image/png", data);
-        }
+        ex.getResponseHeaders().add("X-Width", Integer.toString(inst.width));
+        ex.getResponseHeaders().add("X-Height", Integer.toString(inst.height));
+        if (cur <= since) reply(ex, 204, "text/plain", new byte[0]);
+        else reply(ex, 200, "image/png", data);
     }
 
     /**
@@ -545,22 +652,25 @@ public final class AppletHost {
      */
     private void handleInput(HttpExchange ex) throws IOException {
         if (!authorized(ex)) return;
+        Instance inst = instance(ex);
         String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-        for (String line : body.split("\n")) {
-            String[] t = line.trim().split(" ");
-            if (t.length == 0 || t[0].isEmpty()) continue;
-            try {
-                switch (t[0]) {
-                    case "move": mouse(MouseEvent.MOUSE_MOVED, i(t, 1), i(t, 2), 0); break;
-                    case "down": mouse(MouseEvent.MOUSE_PRESSED, i(t, 1), i(t, 2), i(t, 3)); break;
-                    case "up": mouse(MouseEvent.MOUSE_RELEASED, i(t, 1), i(t, 2), i(t, 3)); break;
-                    case "wheel": wheel(i(t, 1), i(t, 2), i(t, 3)); break;
-                    case "keydown": key(true, t[1]); break;
-                    case "keyup": key(false, t[1]); break;
-                    default: break;
+        if (inst != null && inst.frame != null && inst.slot != null && !inst.failed) {
+            for (String line : body.split("\n")) {
+                String[] t = line.trim().split(" ");
+                if (t.length == 0 || t[0].isEmpty()) continue;
+                try {
+                    switch (t[0]) {
+                        case "move": mouse(inst, MouseEvent.MOUSE_MOVED, i(t, 1), i(t, 2), 0); break;
+                        case "down": mouse(inst, MouseEvent.MOUSE_PRESSED, i(t, 1), i(t, 2), i(t, 3)); break;
+                        case "up": mouse(inst, MouseEvent.MOUSE_RELEASED, i(t, 1), i(t, 2), i(t, 3)); break;
+                        case "wheel": wheel(inst, i(t, 1), i(t, 2), i(t, 3)); break;
+                        case "keydown": key(true, t[1]); break;
+                        case "keyup": key(false, t[1]); break;
+                        default: break;
+                    }
+                } catch (RuntimeException e) {
+                    // malformed or unmappable input is dropped
                 }
-            } catch (RuntimeException e) {
-                // malformed or unmappable input is dropped
             }
         }
         reply(ex, 204, "text/plain", new byte[0]);
@@ -585,20 +695,14 @@ public final class AppletHost {
         return b == 1 ? InputEvent.BUTTON2_DOWN_MASK : b == 2 ? InputEvent.BUTTON3_DOWN_MASK : InputEvent.BUTTON1_DOWN_MASK;
     }
 
-    private static int awtButton(int b) {
-        return b == 1 ? MouseEvent.BUTTON2 : b == 2 ? MouseEvent.BUTTON3 : MouseEvent.BUTTON1;
-    }
-
-    private void mouse(int id, int x, int y, int button) {
-        Point p = frame.getLocationOnScreen();
-        robot.mouseMove(p.x + clamp(x, 0, width - 1), p.y + clamp(y, 0, height - 1));
+    private void mouse(Instance inst, int id, int x, int y, int button) {
+        robot.mouseMove(inst.slot.x + clamp(x, 0, inst.width - 1), inst.slot.y + clamp(y, 0, inst.height - 1));
         if (id == MouseEvent.MOUSE_PRESSED) robot.mousePress(buttonMask(button));
         if (id == MouseEvent.MOUSE_RELEASED) robot.mouseRelease(buttonMask(button));
     }
 
-    private void wheel(int x, int y, int amount) {
-        Point p = frame.getLocationOnScreen();
-        robot.mouseMove(p.x + clamp(x, 0, width - 1), p.y + clamp(y, 0, height - 1));
+    private void wheel(Instance inst, int x, int y, int amount) {
+        robot.mouseMove(inst.slot.x + clamp(x, 0, inst.width - 1), inst.slot.y + clamp(y, 0, inst.height - 1));
         robot.mouseWheel(amount);
     }
 
@@ -637,9 +741,18 @@ public final class AppletHost {
     }
 
     // ------------------------------------------------------------------ misc
-    /** Emits an event line for the browser. Extra args are alternating key, value pairs. */
-    private static void event(String type, String message, String... extra) {
-        StringBuilder sb = new StringBuilder("{\"type\":").append(quote(type));
+    private void dbg(int applet, String msg) {
+        if (debug) {
+            synchronized (System.out) {
+                System.out.println("DBG " + (applet > 0 ? "#" + applet + " " : "") + msg);
+                System.out.flush();
+            }
+        }
+    }
+
+    /** Emits an event line for the browser; "a" is the applet id (0 = host-wide). Extra args are key, value pairs. */
+    private static void emit(int applet, String type, String message, String... extra) {
+        StringBuilder sb = new StringBuilder("{\"a\":").append(applet).append(",\"type\":").append(quote(type));
         if (type.equals("showDocument")) sb.append(",\"url\":").append(quote(message));
         else sb.append(",\"message\":").append(quote(message));
         for (int k = 0; k + 1 < extra.length; k += 2) sb.append(',').append(quote(extra[k])).append(':').append(quote(extra[k + 1]));
@@ -665,10 +778,6 @@ public final class AppletHost {
             }
         }
         return sb.append('"').toString();
-    }
-
-    private void dbg(String msg) {
-        if (debug) { synchronized (System.out) { System.out.println("DBG " + msg); System.out.flush(); } }
     }
 
     private static int parseInt(String s, int dflt) {

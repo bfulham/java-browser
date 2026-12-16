@@ -11,11 +11,11 @@ async function check(name, fn) {
   catch (e) { results.push(['FAIL', name]); console.log('  FAIL ' + name + '\n       ' + String(e.message).split('\n').join('\n       ')); }
 }
 
-async function frame(host, since = 0) {
-  const r = await fetch(host.url(`/frame?seq=${since}`));
+async function frame(host, since = 0, id) {
+  const r = await fetch(host.url(`/frame?seq=${since}`, id));
   return { status: r.status, seq: Number(r.headers.get('x-seq')), buf: Buffer.from(await r.arrayBuffer()) };
 }
-const input = (host, text) => fetch(host.url('/input'), { method: 'POST', body: text });
+const input = (host, text, id) => fetch(host.url('/input', id), { method: 'POST', body: text });
 
 (async () => {
   const { server, port } = await staticServer(path.join(ROOT, 'demo'));
@@ -40,7 +40,7 @@ const input = (host, text) => fetch(host.url('/input'), { method: 'POST', body: 
       assert.strictEqual(f1.buf.slice(1, 4).toString(), 'PNG');
     });
     await check('rejects requests without the token', async () => {
-      const r = await fetch(`http://127.0.0.1:${h.port}/frame?seq=0`);
+      const r = await fetch(`http://127.0.0.1:${h.port}/frame?id=${h.id}&seq=0`);
       assert.strictEqual(r.status, 403);
     });
     await check('animation produces newer frames', async () => {
@@ -68,6 +68,36 @@ const input = (host, text) => fetch(host.url('/input'), { method: 'POST', body: 
     });
     await check('showStatus is forwarded as an event', async () => {
       await waitFor(() => h.events.some((e) => e.type === 'status' && /Button pressed/.test(e.message)));
+    });
+
+    console.log('Sharing one JVM between applets (the old plug-in model)');
+    await check('first applet sees the static counter at 1', async () => assert.ok(h.out.includes('INIT 1')));
+    let second;
+    await check('a second applet launched later shares statics with the first (INIT 2, not INIT 1)', async () => {
+      second = await h.launch({ width: 200, height: 160, 'param.message': 'second' });
+      assert.notStrictEqual(second, h.id);
+      await waitFor(() => h.out.includes('INIT 2'));
+    });
+    await check('both applets render independently with non-overlapping windows', async () => {
+      const a = await waitFor(async () => { const f = await frame(h, 0, h.id); return f.status === 200 && f; });
+      const b = await waitFor(async () => { const f = await frame(h, 0, second); return f.status === 200 && f; });
+      assert.ok(a.buf.length > 1000 && b.buf.length > 1000);
+      assert.notDeepStrictEqual(a.buf, b.buf);
+    });
+    await check('input goes to the right applet (click second applet\'s button)', async () => {
+      const before = h.out.filter((l) => l.startsWith('CLICK')).length;
+      await input(h, 'move 50 114\ndown 50 114 0\nup 50 114 0', second);
+      await waitFor(() => h.out.filter((l) => l.startsWith('CLICK')).length === before + 1);
+    });
+    await check('destroying the first applet calls destroy() and stops serving it', async () => {
+      await fetch(h.url('/stop', h.id), { method: 'POST' });
+      await waitFor(() => h.out.includes('DESTROY'));
+      assert.strictEqual((await frame(h, 0, h.id)).status, 410);
+    });
+    await check('the JVM survives and keeps shared state: a third applet is INIT 3', async () => {
+      const third = await h.launch({ 'param.message': 'third' });
+      await waitFor(() => h.out.includes('INIT 3'));
+      assert.strictEqual((await waitFor(async () => { const f = await frame(h, 0, third); return f.status === 200 && f; })).status, 200);
     });
 
     console.log('Sandbox');

@@ -4,6 +4,8 @@ import java.awt.event.*;
 
 /** A deliberately period-correct applet: AWT widgets, a paint thread, parameters, showStatus. */
 public class DemoApplet extends Applet implements Runnable, ActionListener {
+    /** Shared by every DemoApplet in the same class loader, like a login kept in a static field. */
+    static int instances = 0;
     private Thread anim;
     private int frame = 0;
     private int clicks = 0;
@@ -13,6 +15,7 @@ public class DemoApplet extends Applet implements Runnable, ActionListener {
     private Label echo;
 
     public void init() {
+        System.out.println("INIT " + (++instances));
         String m = getParameter("message");
         if (m != null) message = m;
         setBackground(new Color(0xE8F0FF));
@@ -37,6 +40,8 @@ public class DemoApplet extends Applet implements Runnable, ActionListener {
     }
 
     public void stop() { anim = null; }
+
+    public void destroy() { System.out.println("DESTROY"); }
 
     public void run() {
         while (Thread.currentThread() == anim) {

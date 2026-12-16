@@ -79,14 +79,25 @@ const javaProcs = () => { try { return execSync("pgrep -fc '[A]ppletHost'", { en
     await page.screenshot({ path: path.join(ROOT, 'build', 'e2e-after.png') });
 
     console.log('Lifecycle');
-    await check('navigating away kills the applet JVM', async () => {
+    await check('navigating away destroys the applet but keeps its JVM (shared state survives pages)', async () => {
       await page.goto(`http://127.0.0.1:${port}/nothing.html`).catch(() => {});
-      await waitFor(() => javaProcs() === 0, 8000);
+      await waitFor(() => /DESTROY/.test(log), 8000);
+      assert.strictEqual(javaProcs(), 1);
+    });
+    await check('coming back and running the applet again reuses that JVM (INIT 2)', async () => {
+      await page.goto(`http://127.0.0.1:${port}/index.html`);
+      await page.waitForSelector('[data-java-applet]');
+      const b = await page.locator('[data-java-applet]').first().boundingBox();
+      await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2 + 12);
+      await waitFor(() => /INIT 2/.test(log), 15000);
+      assert.strictEqual(javaProcs(), 1);
     });
   } finally {
     if (browser) await browser.close().catch(() => {});
     app.kill();
-    await sleep(500);
+    await sleep(1500);
+    if (javaProcs() !== 0) { results.push(0); console.log('  FAIL quitting the browser leaves a Java process behind'); }
+    else { results.push(1); console.log('  ok   quitting the browser stops the Java host'); }
     xvfb.proc.removeAllListeners('exit'); xvfb.proc.kill();
     server.close();
   }
