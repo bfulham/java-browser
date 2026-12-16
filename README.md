@@ -19,7 +19,7 @@ This project brings applets back without any plug-in:
 ```
 
 * **`host/AppletHost.java`** – an `appletviewer` replacement that works on any modern JDK (it only uses
-  `java.applet`, which still ships up to JDK 25). It runs the applet's real AWT window on a private
+  `java.applet`, which is deprecated for removal; on a JDK where it is gone the host cannot run). It runs the applet's real AWT window on a private
   Xvfb, screenshots it with `java.awt.Robot` and injects input the same way, so native AWT widgets
   (Button, TextField, Choice…), Swing, threads, `showStatus`, `showDocument`, parameters and `getImage`
   all behave like they did.
@@ -64,7 +64,6 @@ Caveats:
 ## Known limitations
 
 * No JavaScript ↔ applet bridge (LiveConnect): pages that call applet methods from JS won't work.
-* Applets only run in the main document or an iframe, not in a popup `window.open` parent relationship.
 * Only Java. Flash, Silverlight and ActiveX are not handled.
 * Very old servers using SSLv3/TLS 1.0 are refused by both Chromium and Java; use their `http://` address.
 * Applets using removed JDK internals (`sun.*`) or that need a specific old JRE bug may not run.
