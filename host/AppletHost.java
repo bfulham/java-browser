@@ -87,10 +87,12 @@ public final class AppletHost {
     private URL documentBase;
     private URL codeBase;
     private boolean sandboxed = false;
+    private final boolean debug;
 
     private AppletHost(Properties cfg) {
         this.cfg = cfg;
         this.token = cfg.getProperty("token", "");
+        this.debug = "true".equals(cfg.getProperty("debug"));
         this.width = clamp(parseInt(cfg.getProperty("width"), 300), 1, 4096);
         this.height = clamp(parseInt(cfg.getProperty("height"), 150), 1, 4096);
     }
@@ -144,6 +146,10 @@ public final class AppletHost {
             fail("Cannot open a display for the applet: " + t, t);
         }
 
+        dbg("documentbase=" + documentBase + " codebase=" + codeBase + " code=" + cfg.getProperty("code")
+                + " archive=" + cfg.getProperty("archive") + " size=" + width + "x" + height);
+        dbg("params=" + params);
+        dbg("cookie names sent to applet requests=" + cfg.getProperty("cookies", "").replaceAll("=[^;]*", ""));
         installCookies();
         if (!failed) {
             // Everything above this line is trusted host code. Install the sandbox before any applet byte is loaded.
@@ -219,7 +225,16 @@ public final class AppletHost {
             urls.add(codeBase);
 
             // Parent is the platform loader so applets can see the JDK but not this host's classes.
-            URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), ClassLoader.getPlatformClassLoader());
+            URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), ClassLoader.getPlatformClassLoader()) {
+                @Override public Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                    try {
+                        return super.loadClass(name, resolve);
+                    } catch (ClassNotFoundException e) {
+                        dbg("class not found: " + name);
+                        throw e;
+                    }
+                }
+            };
             Class<?> cls = loader.loadClass(code);
             Object o = cls.getDeclaredConstructor().newInstance();
             if (!(o instanceof Applet)) throw new ClassCastException(code + " is not a java.applet.Applet");
@@ -294,6 +309,7 @@ public final class AppletHost {
         final String host = codeBase.getHost();
         java.net.CookieHandler.setDefault(new java.net.CookieHandler() {
             @Override public Map<String, List<String>> get(java.net.URI uri, Map<String, List<String>> h) {
+                dbg("http request " + uri + (cookieJar.isEmpty() ? " (no cookies)" : " (+" + cookieJar.size() + " cookies)"));
                 if (cookieJar.isEmpty() || uri.getHost() == null || !uri.getHost().equalsIgnoreCase(host)) return Collections.emptyMap();
                 StringBuilder sb = new StringBuilder();
                 for (Map.Entry<String, String> e : cookieJar.entrySet()) {
@@ -649,6 +665,10 @@ public final class AppletHost {
             }
         }
         return sb.append('"').toString();
+    }
+
+    private void dbg(String msg) {
+        if (debug) { synchronized (System.out) { System.out.println("DBG " + msg); System.out.flush(); } }
     }
 
     private static int parseInt(String s, int dflt) {

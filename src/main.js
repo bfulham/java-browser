@@ -34,6 +34,7 @@ const applets = new AppletManager((ownerId, appletId, evt) => {
     if (evt.target && !['_self', '_top', '_parent'].includes(evt.target)) createTab(url);
     else tab.view.webContents.loadURL(url);
   } else if (evt.type === 'status') {
+    if (process.env.JAVA_BROWSER_DEBUG) console.log(`[applet ${appletId.slice(0, 4)}] status: ${evt.message}`);
     tab.status = evt.message;
     if (tab.id === activeId) sendState();
   } else {
@@ -252,6 +253,7 @@ ipcMain.handle('applet:start', async (e, spec) => {
   const clean = sanitizeSpec(spec, e.senderFrame.url, e.senderFrame);
   if (clean.error) return clean;
   clean.cookies = await cookieHeaderFor(clean.codebase);
+  if (process.env.JAVA_BROWSER_DEBUG) clean.debug = 'true';
   return applets.start(e.sender.id, clean);
 });
 ipcMain.handle('applet:frame', (e, id, seq) => applets.frame(String(id), e.sender.id, seq));

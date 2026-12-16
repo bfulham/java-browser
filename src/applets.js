@@ -61,7 +61,7 @@ class AppletManager {
     const token = crypto.randomBytes(16).toString('hex');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'java-browser-'));
     const lines = [`token=${token}`];
-    for (const k of ['documentbase', 'codebase', 'code', 'archive', 'object', 'width', 'height', 'name', 'cookies']) {
+    for (const k of ['documentbase', 'codebase', 'code', 'archive', 'object', 'width', 'height', 'name', 'cookies', 'debug']) {
       if (spec[k] !== undefined && spec[k] !== '') lines.push(`${k}=${esc(String(spec[k]), false)}`);
     }
     for (const [k, v] of Object.entries(spec.params || {})) lines.push(`param.${esc(k, true)}=${esc(String(v), false)}`);
@@ -108,7 +108,7 @@ class AppletManager {
       proc.stderr.on('data', (d) => {
         startupLog += d;
         // The JDK nags about setSecurityManager on every start; that is expected, so keep the log readable.
-        const text = String(d).split('\n').filter((l) => l.trim() && !/^WARNING: |^AppletHost$|maintainers of$/.test(l)).join('\n');
+        const text = String(d).split('\n').filter((l) => l.trim() && !/^WARNING: |^AppletHost( \(file:|$)|maintainers of$/.test(l)).join('\n');
         if (text) console.error(`[applet ${id.slice(0, 4)}] ${text}`);
       });
       proc.on('error', (e) => resolve({ error: e.code === 'ENOENT'
