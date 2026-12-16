@@ -75,11 +75,11 @@ const input = (host, text) => fetch(host.url('/input'), { method: 'POST', body: 
       documentbase: base + 'index.html', codebase: 'applets/', code: 'SandboxProbe', width: 300, height: 140,
     }, xvfb.display);
     hosts.push(p);
-    await waitFor(() => p.out.filter((l) => l.startsWith('PROBE ')).length >= 8);
+    await waitFor(() => p.out.filter((l) => l.startsWith('PROBE ')).length >= 10);
     const probe = Object.fromEntries(p.out.filter((l) => l.startsWith('PROBE ')).map((l) => l.slice(6).split(/: (?=[^:]*$)/)));
     for (const [what, want] of Object.entries({
       'read user.home': 'blocked', 'read java.version': 'ALLOWED', 'read /etc/passwd': 'blocked', 'write /tmp/x': 'blocked',
-      exec: 'blocked', 'System.exit': 'blocked', 'connect elsewhere': 'blocked', 'connect codebase': 'ALLOWED',
+      exec: 'blocked', 'getImage from codebase': 'ALLOWED', 'getImage elsewhere': 'blocked', 'System.exit': 'blocked', 'connect elsewhere': 'blocked', 'connect codebase': 'ALLOWED',
     })) {
       await check(`${what} -> ${want}`, async () => assert.strictEqual(probe[what], want));
     }

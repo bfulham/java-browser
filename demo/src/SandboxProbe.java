@@ -14,6 +14,8 @@ public class SandboxProbe extends Applet {
         probe("exec", () -> { Runtime.getRuntime().exec("true"); });
         probe("System.exit", () -> { System.exit(1); });
         probe("connect elsewhere", () -> { new java.net.Socket("example.com", 80); });
+        probe("getImage from codebase", () -> { Toolkit.getDefaultToolkit().getImage(new java.net.URL(getCodeBase(), "demo.jar")); });
+        probe("getImage elsewhere", () -> { Toolkit.getDefaultToolkit().getImage(new java.net.URL("http://example.com/a.gif")); });
         probe("connect codebase", () -> {
             try (java.net.Socket s = new java.net.Socket(getCodeBase().getHost(), getCodeBase().getPort() > 0 ? getCodeBase().getPort() : 80)) {
                 s.isConnected();

@@ -335,6 +335,17 @@ public final class AppletHost {
                 if (colon > 0 && h.indexOf(']') < colon) h = h.substring(0, colon);
                 return !codeHost.isEmpty() && h.equalsIgnoreCase(codeHost);
             }
+            if (p instanceof java.net.URLPermission) {
+                // Toolkit.getImage(url), URLConnection etc.: same rule as sockets, only back to the codebase host.
+                try {
+                    java.net.URI u = new java.net.URI(name.split("\\s")[0]);
+                    String sch = u.getScheme();
+                    return ("http".equals(sch) || "https".equals(sch)) && !codeHost.isEmpty()
+                            && codeHost.equalsIgnoreCase(u.getHost());
+                } catch (Exception e) {
+                    return false;
+                }
+            }
             if (p instanceof java.util.PropertyPermission) {
                 return "read".equals(actions) && READABLE_PROPS.contains(name);
             }

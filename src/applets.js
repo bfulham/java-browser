@@ -105,7 +105,12 @@ class AppletManager {
           }
         }
       });
-      proc.stderr.on('data', (d) => { startupLog += d; console.error(`[applet ${id.slice(0, 4)}] ${String(d).trimEnd()}`); });
+      proc.stderr.on('data', (d) => {
+        startupLog += d;
+        // The JDK nags about setSecurityManager on every start; that is expected, so keep the log readable.
+        const text = String(d).split('\n').filter((l) => l.trim() && !/^WARNING: |^AppletHost$|maintainers of$/.test(l)).join('\n');
+        if (text) console.error(`[applet ${id.slice(0, 4)}] ${text}`);
+      });
       proc.on('error', (e) => resolve({ error: e.code === 'ENOENT'
         ? 'Java was not found. Install a JDK/JRE (e.g. "sudo apt install openjdk-21-jre") or set JAVA_BROWSER_JAVA.'
         : String(e) }));
